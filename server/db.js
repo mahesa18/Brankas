@@ -75,4 +75,30 @@ CREATE TABLE IF NOT EXISTS invites (
 );
 `);
 
+// berbagi folder antar user (E2E): kunci publik per user, folder bersama terenkripsi kunci folder
+const addCol = (t, c, def) => { if (!db.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${def}`); };
+addCol('users', 'pub_key', 'TEXT');        // kunci publik ECDH P-256 (raw, base64)
+addCol('users', 'priv_enc', 'TEXT');       // kunci privat, dienkripsi encKey user (server tidak bisa membuka)
+addCol('attachments', 'folder_id', 'TEXT'); // lampiran yang ikut folder bersama
+db.exec(`
+CREATE TABLE IF NOT EXISTS shared_folders (
+  id          TEXT    PRIMARY KEY,
+  owner_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  data        TEXT    NOT NULL,           -- {name, items} terenkripsi kunci folder
+  rev         INTEGER NOT NULL DEFAULT 1,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shared_members (
+  folder_id   TEXT    NOT NULL REFERENCES shared_folders(id) ON DELETE CASCADE,
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role        TEXT    NOT NULL,           -- owner | edit | view
+  key_enc     TEXT    NOT NULL,           -- kunci folder dibungkus untuk user ini (ECDH + AES-GCM)
+  added_at    INTEGER NOT NULL,
+  PRIMARY KEY (folder_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS shared_members_user ON shared_members(user_id);
+CREATE INDEX IF NOT EXISTS attachments_folder ON attachments(folder_id);
+`);
+
 module.exports = { db, DB_PATH };

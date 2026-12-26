@@ -323,7 +323,7 @@ app.put('/api/vault', auth, (req, res) => {
 // ganti master password: klien mengenkripsi ulang vault dengan kunci baru
 app.post('/api/account/password', auth, async (req, res) => {
   if (limited('chg:' + req.userId, 10, 15 * 60000)) return res.status(429).json({ error: 'Terlalu banyak percobaan.' });
-  const { authKey, newKdfSalt, newKdfIter, newAuthKey, vault, rev } = req.body || {};
+  const { authKey, newKdfSalt, newKdfIter, newAuthKey, vault, rev, newPrivEnc } = req.body || {};
   const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.userId);
   if (!(await verifyAuthKey(u, authKey))) return res.status(401).json({ error: 'Master password lama salah.' });
   if (!isB64(newKdfSalt, 16, 64) || !Number.isInteger(newKdfIter) || newKdfIter < KDF_ITER_MIN || newKdfIter > KDF_ITER_MAX
@@ -331,11 +331,13 @@ app.post('/api/account/password', auth, async (req, res) => {
     return res.status(400).json({ error: 'Data tidak valid.' });
   }
   if (rev !== u.rev) return res.status(409).json({ error: 'Vault diubah dari perangkat lain. Muat ulang lalu coba lagi.', rev: u.rev });
+  if (u.priv_enc && !validVault(newPrivEnc)) return res.status(400).json({ error: 'Kunci berbagi tidak ikut dikirim. Muat ulang halaman lalu coba lagi.' });
   const authSalt = crypto.randomBytes(16);
   const authHash = await scrypt(Buffer.from(newAuthKey, 'base64'), authSalt);
   db.transaction(() => {
     db.prepare(`UPDATE users SET kdf_salt=?, kdf_iter=?, auth_salt=?, auth_hash=?, vault=?, rev=rev+1, updated_at=? WHERE id=?`)
       .run(newKdfSalt, newKdfIter, authSalt.toString('base64'), authHash.toString('base64'), JSON.stringify(vault), now(), u.id);
+    if (newPrivEnc) db.prepare('UPDATE users SET priv_enc = ? WHERE id = ?').run(JSON.stringify(newPrivEnc), u.id);
     db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').run(u.id, req.tokenHash); // keluarkan perangkat lain
   })();
   res.json({ rev: u.rev + 1 });
@@ -353,6 +355,9 @@ app.post('/api/account/delete', auth, async (req, res) => {
 // ---------- lampiran ----------
 const ATT_ID = /^[a-f0-9]{32}$/;
 const usage = (uid) => db.prepare('SELECT COALESCE(SUM(size), 0) AS n FROM attachments WHERE user_id = ?').get(uid).n;
+// pemilik lampiran, atau anggota folder bersama tempat lampiran itu ditautkan
+const READ_ATT = `a.id = ? AND (a.user_id = ? OR (a.folder_id IS NOT NULL AND EXISTS
+  (SELECT 1 FROM shared_members m WHERE m.folder_id = a.folder_id AND m.user_id = ?)))`;
 
 app.get('/api/attachments/usage', auth, (req, res) => {
   res.json({ used: usage(req.userId), quota: ATTACH_QUOTA, max: ATTACH_MAX });
@@ -369,7 +374,7 @@ app.post('/api/attachments', auth, express.raw({ type: 'application/octet-stream
 
 app.get('/api/attachments/:id', auth, (req, res) => {
   if (!ATT_ID.test(req.params.id)) return res.status(400).json({ error: 'ID tidak valid.' });
-  const row = db.prepare('SELECT data FROM attachments WHERE id = ? AND user_id = ?').get(req.params.id, req.userId);
+  const row = db.prepare(`SELECT a.data FROM attachments a WHERE ${READ_ATT}`).get(req.params.id, req.userId, req.userId);
   if (!row) return res.status(404).json({ error: 'Lampiran tidak ditemukan.' });
   res.set('Content-Type', 'application/octet-stream');
   res.send(row.data);
@@ -378,12 +383,12 @@ app.get('/api/attachments/:id', auth, (req, res) => {
 // salin lampiran (untuk fitur Duplikat item)
 app.post('/api/attachments/:id/copy', auth, (req, res) => {
   if (!ATT_ID.test(req.params.id)) return res.status(400).json({ error: 'ID tidak valid.' });
-  const row = db.prepare('SELECT size FROM attachments WHERE id = ? AND user_id = ?').get(req.params.id, req.userId);
+  const row = db.prepare(`SELECT a.size FROM attachments a WHERE ${READ_ATT}`).get(req.params.id, req.userId, req.userId);
   if (!row) return res.status(404).json({ error: 'Lampiran tidak ditemukan.' });
   if (usage(req.userId) + row.size > ATTACH_QUOTA) return res.status(413).json({ error: 'Kuota lampiran akun ini sudah penuh.' });
   const id = crypto.randomBytes(16).toString('hex');
-  db.prepare('INSERT INTO attachments (id, user_id, size, created_at, data) SELECT ?, user_id, size, ?, data FROM attachments WHERE id = ? AND user_id = ?')
-    .run(id, now(), req.params.id, req.userId);
+  db.prepare('INSERT INTO attachments (id, user_id, size, created_at, data) SELECT ?, ?, size, ?, data FROM attachments WHERE id = ?')
+    .run(id, req.userId, now(), req.params.id);
   res.status(201).json({ id });
 });
 
@@ -391,6 +396,147 @@ app.delete('/api/attachments/:id', auth, (req, res) => {
   if (!ATT_ID.test(req.params.id)) return res.status(400).json({ error: 'ID tidak valid.' });
   db.prepare('DELETE FROM attachments WHERE id = ? AND user_id = ?').run(req.params.id, req.userId);
   res.json({ ok: true });
+});
+
+// ---------- berbagi folder (E2E) ----------
+const FID = /^[A-Za-z0-9_-]{6,40}$/;
+const SHARE_ROLES = new Set(['view', 'edit']);
+const validKeyEnc = (k) => k && typeof k === 'object' && isB64(k.epk, 80, 100) && isB64(k.iv, 16, 24) && isB64(k.ct, 40, 100);
+const roleOf = (fid, uid) => db.prepare('SELECT role FROM shared_members WHERE folder_id = ? AND user_id = ?').get(fid, uid)?.role;
+// cek daftar anggota dari klien; needKey=false: anggota lama boleh tanpa keyEnc (kunci lama dipakai)
+function checkMembers(list, me, existing, needKey) {
+  if (!Array.isArray(list) || list.length > 100) return 'Daftar anggota tidak valid.';
+  const seen = new Set();
+  for (const m of list) {
+    if (!m || !Number.isInteger(m.userId) || m.userId === me || seen.has(m.userId) || !SHARE_ROLES.has(m.role)) return 'Daftar anggota tidak valid.';
+    seen.add(m.userId);
+    if (m.keyEnc !== undefined ? !validKeyEnc(m.keyEnc) : (needKey || !existing.has(m.userId))) return 'Kunci anggota tidak valid.';
+    if (!db.prepare('SELECT 1 FROM users WHERE id = ? AND pub_key IS NOT NULL').get(m.userId)) return 'Ada anggota yang tidak ditemukan.';
+  }
+  return null;
+}
+
+app.get('/api/keys', auth, (req, res) => {
+  const u = db.prepare('SELECT pub_key, priv_enc FROM users WHERE id = ?').get(req.userId);
+  res.json({ pub: u.pub_key || null, privEnc: u.priv_enc ? JSON.parse(u.priv_enc) : null });
+});
+app.post('/api/keys', auth, (req, res) => {
+  const { pub, privEnc } = req.body || {};
+  if (!isB64(pub, 80, 100) || !validVault(privEnc)) return res.status(400).json({ error: 'Kunci tidak valid.' });
+  const r = db.prepare('UPDATE users SET pub_key = ?, priv_enc = ? WHERE id = ? AND pub_key IS NULL').run(pub, JSON.stringify(privEnc), req.userId);
+  if (!r.changes) return res.status(409).json({ error: 'Kunci sudah ada.' });
+  res.status(201).json({ ok: true });
+});
+
+// cari user (untuk menambah anggota folder) — hanya untuk user yang sudah login
+app.get('/api/users/lookup', auth, (req, res) => {
+  if (limited('lookup:' + req.userId, 60, 15 * 60000)) return res.status(429).json({ error: 'Terlalu banyak pencarian. Coba lagi nanti.' });
+  const u = db.prepare('SELECT id, username, pub_key FROM users WHERE username = ?').get(normUser(req.query.u));
+  if (!u) return res.status(404).json({ error: 'User tidak ditemukan.' });
+  if (u.id === req.userId) return res.status(400).json({ error: 'Itu akunmu sendiri.' });
+  if (!u.pub_key) return res.status(409).json({ error: `“${u.username}” belum pernah masuk ke Brankas versi terbaru. Minta dia login sekali, lalu coba lagi.` });
+  res.json({ userId: u.id, username: u.username, pub: u.pub_key });
+});
+
+app.get('/api/shared', auth, (req, res) => {
+  const rows = db.prepare(`SELECT f.id, f.data, f.rev, o.username AS owner_name, m.role, m.key_enc
+    FROM shared_members m JOIN shared_folders f ON f.id = m.folder_id JOIN users o ON o.id = f.owner_id
+    WHERE m.user_id = ?`).all(req.userId);
+  const mem = db.prepare(`SELECT m.user_id, u.username, m.role FROM shared_members m JOIN users u ON u.id = m.user_id
+    WHERE m.folder_id = ? ORDER BY m.role = 'owner' DESC, u.username`);
+  res.json(rows.map((r) => ({
+    id: r.id, data: JSON.parse(r.data), rev: r.rev, role: r.role, ownerName: r.owner_name, keyEnc: JSON.parse(r.key_enc),
+    members: mem.all(r.id).map((m) => ({ userId: m.user_id, username: m.username, role: m.role })),
+  })));
+});
+
+app.post('/api/shared', auth, (req, res) => {
+  if (limited('share:' + req.userId, 60, 15 * 60000)) return res.status(429).json({ error: 'Terlalu banyak permintaan.' });
+  const { id, data, ownerKeyEnc, members } = req.body || {};
+  if (!FID.test(id || '') || !validVault(data) || !validKeyEnc(ownerKeyEnc)) return res.status(400).json({ error: 'Data folder tidak valid.' });
+  const bad = checkMembers(members, req.userId, new Set(), true);
+  if (bad) return res.status(400).json({ error: bad });
+  if (db.prepare('SELECT 1 FROM shared_folders WHERE id = ?').get(id)) return res.status(409).json({ error: 'Folder ini sudah dibagikan.' });
+  const t = now();
+  db.transaction(() => {
+    db.prepare('INSERT INTO shared_folders (id, owner_id, data, rev, created_at, updated_at) VALUES (?,?,?,1,?,?)').run(id, req.userId, JSON.stringify(data), t, t);
+    const ins = db.prepare('INSERT INTO shared_members (folder_id, user_id, role, key_enc, added_at) VALUES (?,?,?,?,?)');
+    ins.run(id, req.userId, 'owner', JSON.stringify(ownerKeyEnc), t);
+    for (const m of members) ins.run(id, m.userId, m.role, JSON.stringify(m.keyEnc), t);
+  })();
+  res.status(201).json({ rev: 1 });
+});
+
+// simpan isi folder bersama (pemilik & anggota "Bisa edit")
+app.put('/api/shared/:id', auth, (req, res) => {
+  const role = roleOf(req.params.id, req.userId);
+  if (!role) return res.status(404).json({ error: 'Folder bersama tidak ditemukan atau kamu sudah bukan anggota.' });
+  if (role === 'view') return res.status(403).json({ error: 'Kamu hanya punya akses lihat di folder ini.' });
+  const { data, rev } = req.body || {};
+  if (!validVault(data) || !Number.isInteger(rev)) return res.status(400).json({ error: 'Data folder tidak valid.' });
+  const r = db.prepare('UPDATE shared_folders SET data = ?, rev = rev + 1, updated_at = ? WHERE id = ? AND rev = ?').run(JSON.stringify(data), now(), req.params.id, rev);
+  if (!r.changes) return res.status(409).json({ error: 'Folder bersama diubah anggota lain.' });
+  res.json({ rev: rev + 1 });
+});
+
+// atur anggota (pemilik). Bila data dikirim: kunci folder diganti (setelah ada anggota yang dikeluarkan)
+app.put('/api/shared/:id/members', auth, (req, res) => {
+  if (roleOf(req.params.id, req.userId) !== 'owner') return res.status(403).json({ error: 'Hanya pemilik folder yang bisa mengatur anggota.' });
+  const { members, ownerKeyEnc, data, rev } = req.body || {};
+  const rotate = data !== undefined;
+  if (rotate && (!validVault(data) || !validKeyEnc(ownerKeyEnc) || !Number.isInteger(rev))) return res.status(400).json({ error: 'Data folder tidak valid.' });
+  const existing = new Map(db.prepare("SELECT user_id, key_enc FROM shared_members WHERE folder_id = ? AND role != 'owner'").all(req.params.id).map((m) => [m.user_id, m.key_enc]));
+  const bad = checkMembers(members, req.userId, new Set(existing.keys()), rotate);
+  if (bad) return res.status(400).json({ error: bad });
+  let newRev = null;
+  try {
+    db.transaction(() => {
+      if (rotate) {
+        const r = db.prepare('UPDATE shared_folders SET data = ?, rev = rev + 1, updated_at = ? WHERE id = ? AND rev = ?').run(JSON.stringify(data), now(), req.params.id, rev);
+        if (!r.changes) throw Object.assign(new Error('conflict'), { code: 'REV' });
+        db.prepare("UPDATE shared_members SET key_enc = ? WHERE folder_id = ? AND role = 'owner'").run(JSON.stringify(ownerKeyEnc), req.params.id);
+        newRev = rev + 1;
+      }
+      db.prepare("DELETE FROM shared_members WHERE folder_id = ? AND role != 'owner'").run(req.params.id);
+      const ins = db.prepare('INSERT INTO shared_members (folder_id, user_id, role, key_enc, added_at) VALUES (?,?,?,?,?)');
+      for (const m of members) ins.run(req.params.id, m.userId, m.role, m.keyEnc ? JSON.stringify(m.keyEnc) : existing.get(m.userId), now());
+    })();
+  } catch (e) {
+    if (e.code === 'REV') return res.status(409).json({ error: 'Folder bersama diubah anggota lain. Coba lagi.' });
+    throw e;
+  }
+  res.json({ rev: newRev ?? db.prepare('SELECT rev FROM shared_folders WHERE id = ?').get(req.params.id).rev });
+});
+
+// berhenti berbagi (pemilik) — isi folder sudah dipindah klien ke vault pribadinya
+app.delete('/api/shared/:id', auth, (req, res) => {
+  if (roleOf(req.params.id, req.userId) !== 'owner') return res.status(403).json({ error: 'Hanya pemilik folder.' });
+  db.transaction(() => {
+    db.prepare('UPDATE attachments SET folder_id = NULL WHERE folder_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM shared_folders WHERE id = ?').run(req.params.id);
+  })();
+  res.json({ ok: true });
+});
+
+// keluar dari folder (anggota)
+app.post('/api/shared/:id/leave', auth, (req, res) => {
+  const role = roleOf(req.params.id, req.userId);
+  if (!role) return res.status(404).json({ error: 'Kamu bukan anggota folder ini.' });
+  if (role === 'owner') return res.status(400).json({ error: 'Pemilik tidak bisa keluar. Gunakan “Berhenti berbagi”.' });
+  db.prepare('DELETE FROM shared_members WHERE folder_id = ? AND user_id = ?').run(req.params.id, req.userId);
+  res.json({ ok: true });
+});
+
+// tautkan lampiran milik sendiri ke folder bersama agar bisa diunduh anggota
+app.post('/api/shared/:id/attachments', auth, (req, res) => {
+  const role = roleOf(req.params.id, req.userId);
+  if (role !== 'owner' && role !== 'edit') return res.status(403).json({ error: 'Tidak diizinkan.' });
+  const ids = req.body?.ids;
+  if (!Array.isArray(ids) || ids.length > 500 || !ids.every((x) => typeof x === 'string' && ATT_ID.test(x))) return res.status(400).json({ error: 'Daftar lampiran tidak valid.' });
+  const up = db.prepare('UPDATE attachments SET folder_id = ? WHERE id = ? AND user_id = ?');
+  let n = 0;
+  db.transaction(() => { for (const x of ids) n += up.run(req.params.id, x, req.userId).changes; })();
+  res.json({ linked: n });
 });
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Tidak ditemukan.' }));

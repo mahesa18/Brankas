@@ -19,6 +19,13 @@
   let username = null, rev = 0, kdfIter = ITER;
   let attachMax = 25 * 1048576;  // diperbarui dari /api/config
   let isAdmin = false;
+  // berbagi folder (E2E)
+  let myPriv = null, myPub = null, myPrivPk8 = null, shareDlg = null;
+  const shared = new Map();      // folderId -> { key, keyRaw, rev, role, isOwner, ownerName, members, snap, linked }
+  const ROLE_LABEL = { owner: 'Pemilik', edit: 'Bisa edit', view: 'Bisa lihat' };
+  const canEdit = (it) => shared.get(it?.folder)?.role !== 'view';
+  const canEditFolder = (fid) => shared.get(fid)?.role !== 'view';
+  const writableFolders = () => data.folders.filter((f) => canEditFolder(f.id));
   // Cloudflare Turnstile
   let tsSiteKey = null, tsWidget = null, tsToken = null;
   function loadTurnstile() {
@@ -112,7 +119,22 @@
   function persist() {
     const job = saving.then(async () => {
       if (!cryptoKey) return;
-      const vault = await seal(cryptoKey, data);
+      // folder bersama yang berubah disimpan terpisah, terenkripsi kunci foldernya
+      for (const [id, sh] of shared) {
+        const j = sharedJson(id);
+        if (j === sh.snap || sh.role === 'view') continue;
+        const box = await seal(sh.key, JSON.parse(j));
+        try {
+          sh.rev = (await api('PUT', `/api/shared/${id}`, { data: box, rev: sh.rev })).rev; sh.snap = j;
+          linkAttachments(id).catch(() => {});
+        } catch (e) {
+          if (e.status === 401) { lock('Sesi berakhir. Silakan masuk lagi.'); throw e; }
+          if ([403, 404, 409].includes(e.status)) { await loadShared(); render(); toast('Folder bersama diubah anggota lain atau aksesmu berubah — data terbaru dimuat. Ulangi perubahanmu.'); }
+          else toast('Gagal menyimpan folder bersama: ' + e.message);
+          throw e;
+        }
+      }
+      const vault = await seal(cryptoKey, personalData());
       try { rev = (await api('PUT', '/api/vault', { vault, rev })).rev; }
       catch (e) {
         if (e.status === 409) { await reloadVault(); toast('Vault diubah di perangkat lain — data terbaru dimuat. Ulangi perubahanmu.'); }
@@ -127,7 +149,130 @@
   async function reloadVault() {
     const r = await api('GET', '/api/vault');
     data = migrate(await unseal(cryptoKey, r.vault)); rev = r.rev;
+    shared.clear();
+    await loadShared().catch(() => {});
     render();
+  }
+
+  // ---------- berbagi folder: kunci & sinkronisasi ----------
+  // Tiap user punya pasangan kunci ECDH P-256; kunci privat dienkripsi encKey (server tak bisa membuka).
+  // Tiap folder bersama punya kunci AES acak; kunci itu "dibungkus" per anggota memakai kunci publiknya.
+  const ECDH = { name: 'ECDH', namedCurve: 'P-256' };
+  async function shareAes(bits, usage) {
+    const m = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: enc.encode('brankas-share-v1') },
+      m, { name: 'AES-GCM', length: 256 }, false, usage);
+  }
+  async function wrapFor(pubB64, keyRaw) {
+    const pub = await crypto.subtle.importKey('raw', unb64(pubB64), ECDH, false, []);
+    const eph = await crypto.subtle.generateKey(ECDH, true, ['deriveBits']);
+    const k = await shareAes(await crypto.subtle.deriveBits({ name: 'ECDH', public: pub }, eph.privateKey, 256), ['encrypt']);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, keyRaw);
+    return { epk: b64(await crypto.subtle.exportKey('raw', eph.publicKey)), iv: b64(iv), ct: b64(ct) };
+  }
+  async function unwrapKey(ke) {
+    const epk = await crypto.subtle.importKey('raw', unb64(ke.epk), ECDH, false, []);
+    const k = await shareAes(await crypto.subtle.deriveBits({ name: 'ECDH', public: epk }, myPriv, 256), ['decrypt']);
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(ke.iv) }, k, unb64(ke.ct)));
+  }
+  async function ensureKeys() {
+    const r = await api('GET', '/api/keys');
+    if (r.pub && r.privEnc) {
+      myPrivPk8 = (await unseal(cryptoKey, r.privEnc)).k;
+      myPriv = await crypto.subtle.importKey('pkcs8', unb64(myPrivPk8), ECDH, false, ['deriveBits']);
+      myPub = r.pub;
+      return;
+    }
+    const kp = await crypto.subtle.generateKey(ECDH, true, ['deriveBits']);
+    const pk8 = b64(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
+    const pub = b64(await crypto.subtle.exportKey('raw', kp.publicKey));
+    await api('POST', '/api/keys', { pub, privEnc: await seal(cryptoKey, { k: pk8 }) });
+    myPriv = kp.privateKey; myPub = pub; myPrivPk8 = pk8;
+  }
+  async function initSharing() {
+    try { await ensureKeys(); await loadShared(); }
+    catch (e) { console.warn('Berbagi folder tidak aktif:', e.message); }
+  }
+  const sharedJson = (id) => JSON.stringify({ name: data.folders.find((f) => f.id === id)?.name || 'Folder bersama', items: data.items.filter((i) => i.folder === id) });
+  function personalData() {
+    return { ...data, folders: data.folders.filter((f) => !f.shared), items: data.items.filter((i) => !shared.has(i.folder)) };
+  }
+  // ambil semua folder bersama milik/diikuti user, lalu gabungkan ke tampilan
+  async function loadShared() {
+    if (!myPriv || !data) return;
+    const list = await api('GET', '/api/shared');
+    const old = new Set(shared.keys()), ids = new Set(list.map((x) => x.id));
+    data.items = data.items.filter((i) => !old.has(i.folder) || ids.has(i.folder));
+    data.folders = data.folders.filter((f) => !f.shared && !ids.has(f.id));
+    shared.clear();
+    for (const sf of list) {
+      try {
+        const keyRaw = await unwrapKey(sf.keyEnc);
+        const key = await crypto.subtle.importKey('raw', keyRaw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+        const obj = await unseal(key, sf.data);
+        const its = (obj.items || []).map((i) => ({ ...i, folder: sf.id }));
+        const got = new Set(its.map((i) => i.id));
+        data.items = data.items.filter((i) => i.folder !== sf.id && !got.has(i.id)).concat(its);
+        data.folders.push({ id: sf.id, name: obj.name || 'Folder bersama', shared: true });
+        shared.set(sf.id, { key, keyRaw, rev: sf.rev, role: sf.role, isOwner: sf.role === 'owner', ownerName: sf.ownerName, members: sf.members, linked: new Set() });
+        shared.get(sf.id).snap = sharedJson(sf.id);
+      } catch (e) { console.warn('Folder bersama tidak bisa dibuka:', sf.id, e.message); }
+    }
+  }
+  async function linkAttachments(id) {
+    const sh = shared.get(id); if (!sh || sh.role === 'view') return;
+    const ids = data.items.filter((i) => i.folder === id).flatMap((i) => (i.attachments || []).map((a) => a.id)).filter((x) => !sh.linked.has(x));
+    if (!ids.length) return;
+    await api('POST', `/api/shared/${id}/attachments`, { ids });
+    ids.forEach((x) => sh.linked.add(x));
+  }
+  async function createShare(f, draft) {
+    await saving;
+    const keyRaw = crypto.getRandomValues(new Uint8Array(32));
+    const key = await crypto.subtle.importKey('raw', keyRaw, 'AES-GCM', false, ['encrypt']);
+    const members = [];
+    for (const m of draft) members.push({ userId: m.userId, role: m.role, keyEnc: await wrapFor(m.pub, keyRaw) });
+    await api('POST', '/api/shared', { id: f.id, data: await seal(key, JSON.parse(sharedJson(f.id))), ownerKeyEnc: await wrapFor(myPub, keyRaw), members });
+    await loadShared();
+    await persist();                       // folder & isinya keluar dari vault pribadi
+    await linkAttachments(f.id).catch(() => {});
+  }
+  async function updateMembers(f, draft) {
+    await saving;
+    const sh = shared.get(f.id);
+    const removed = sh.members.filter((m) => m.role !== 'owner' && !draft.some((d) => d.userId === m.userId));
+    const body = { members: [] };
+    if (removed.length) {
+      // ada yang dikeluarkan: ganti kunci folder agar mantan anggota tak bisa membaca perubahan berikutnya
+      const keyRaw = crypto.getRandomValues(new Uint8Array(32));
+      const key = await crypto.subtle.importKey('raw', keyRaw, 'AES-GCM', false, ['encrypt']);
+      for (const m of draft) {
+        const pub = m.pub || (await api('GET', '/api/users/lookup?u=' + encodeURIComponent(m.username))).pub;
+        body.members.push({ userId: m.userId, role: m.role, keyEnc: await wrapFor(pub, keyRaw) });
+      }
+      Object.assign(body, { ownerKeyEnc: await wrapFor(myPub, keyRaw), data: await seal(key, JSON.parse(sharedJson(f.id))), rev: sh.rev });
+    } else {
+      for (const m of draft) body.members.push({ userId: m.userId, role: m.role, ...(m.isNew ? { keyEnc: await wrapFor(m.pub, sh.keyRaw) } : {}) });
+    }
+    await api('PUT', `/api/shared/${f.id}/members`, body);
+    await loadShared();
+  }
+  async function unshareFolder(f) {
+    await saving;
+    if (!shared.has(f.id)) return;
+    shared.delete(f.id);
+    const nf = data.folders.find((x) => x.id === f.id); if (nf) delete nf.shared;
+    try { await persist(); } catch (e) { await loadShared(); render(); throw e; }   // isi pindah ke vault pribadi dulu
+    await api('DELETE', `/api/shared/${f.id}`);
+    render();
+  }
+  async function leaveFolder(f) {
+    await api('POST', `/api/shared/${f.id}/leave`, {});
+    shared.delete(f.id);
+    data.folders = data.folders.filter((x) => x.id !== f.id);
+    data.items = data.items.filter((i) => i.folder !== f.id);
+    go('items', 'all');
   }
 
   // ---------- jenis item ----------
@@ -294,6 +439,7 @@
     mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 6.5 8.5 6 8.5-6"/>',
     alert: '<path d="M12 3 2 20h20Z"/><path d="M12 10v4"/><path d="M12 17h.01"/>',
     check: '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+    lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
     gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>',
   };
   function icon(name, fill) {
@@ -365,6 +511,7 @@
       username = st.u; salt = unb64(st.salt); kdfIter = st.iter; isAdmin = !!s.isAdmin;
       const r = await api('GET', '/api/vault');
       data = migrate(await unseal(cryptoKey, r.vault)); rev = r.rev;
+      await initSharing();
       return true;
     } catch {
       sessionStorage.removeItem(SESS_KEY);
@@ -416,6 +563,7 @@
     if (cryptoKey) api('POST', '/api/logout', {}).catch(() => {});
     sessionStorage.removeItem(SESS_KEY); sessionStorage.removeItem(UI_KEY); wrapRaw = null;
     cryptoKey = null; data = null; salt = null; username = null; rev = 0; sel = null; showDetail = false; revealed.clear(); isAdmin = false;
+    myPriv = null; myPub = null; myPrivPk8 = null; shared.clear(); if (shareDlg?.open) shareDlg.close();
     $('#app').classList.remove('drawer');
     if ($('#modal').open) $('#modal').close();
     closeView();
@@ -465,6 +613,7 @@
       }
       username = user;
       localStorage.setItem('brankas.lastUser', user);
+      await initSharing();
       await saveSession();
       $('#mp').value = ''; $('#mp2').value = ''; $('#code').value = '';
       enterApp();
@@ -527,7 +676,7 @@
       navBtn('Arsip', 'archive', isItems && filter === 'archive', () => go('items', 'archive'), data.items.length - live.length));
     $('#nav-folders').replaceChildren(...(data.folders.length
       ? [...data.folders].sort((a, b) => a.name.localeCompare(b.name)).map((f) =>
-          navBtn(f.name, 'folder', isItems && filter === 'folder:' + f.id, () => go('items', 'folder:' + f.id), cnt((i) => i.folder === f.id)))
+          navBtn(f.name, f.shared ? 'users' : 'folder', isItems && filter === 'folder:' + f.id, () => go('items', 'folder:' + f.id), cnt((i) => i.folder === f.id)))
       : [h('p', { class: 'small muted', style: 'padding:4px 12px' }, 'Belum ada folder')]));
     $('#nav-tools').replaceChildren(
       navBtn('Generator', 'gen', view === 'generator', () => go('generator')),
@@ -589,13 +738,19 @@
     else if (folder) title = folder.name;
     $('#items-title').textContent = title;
     $('#folder-acts').hidden = !folder;
+    const sf = folder && shared.get(folder.id);
+    $('#folder-share').hidden = !folder || !myPriv;
+    $('#folder-share').lastChild.textContent = sf ? (sf.isOwner ? 'Kelola berbagi' : 'Anggota') : 'Bagikan';
+    $('#folder-rename').hidden = !!sf && !sf.isOwner;
+    $('#folder-del').hidden = !!sf && !sf.isOwner;
 
     const items = data.items
       .filter((i) => (filter === 'archive' ? i.archived : !i.archived))
       .filter((i) => filter === 'all' || filter === 'archive' || (filter === 'fav' ? i.fav : filter.startsWith('type:') ? i.type === filter.slice(5) : i.folder === folder?.id))
       .filter((i) => !q || [i.name, TYPES[i.type].sub(i), i.url, i.host, i.email].some((x) => (x || '').toLowerCase().includes(q)))
       .sort((a, b) => (b.fav - a.fav) || (a.name || '').localeCompare(b.name || ''));
-    $('#items-sub').textContent = `${items.length} item${folder ? ' di folder ini' : ''} · klik kartu untuk melihat & menyalin isinya`;
+    const sfInfo = sf ? ` · folder bersama ${sf.isOwner ? 'milikmu' : 'milik ' + sf.ownerName} · ${sf.members.length} anggota${sf.isOwner ? '' : ' · akses: ' + ROLE_LABEL[sf.role].toLowerCase()}` : '';
+    $('#items-sub').textContent = `${items.length} item${folder ? ' di folder ini' : ''}${sfInfo} · klik kartu untuk melihat & menyalin isinya`;
 
     const list = $('#list');
     if (filter === 'all') { list.className = 'all-view'; renderAllView(list, items); return; }
@@ -637,21 +792,15 @@
     const act = (ic, label, fn, cls) => h('button', { type: 'button', role: 'menuitem', class: 'menu-item' + (cls ? ' ' + cls : ''),
       onclick: () => { closeItemMenu(); fn(); } }, icon(ic), label);
     const save = async (msg) => { render(); try { await persist(); toast(msg); } catch {} };
-    itemMenu.replaceChildren(
+    if (!canEdit(it)) itemMenu.replaceChildren(
+      act('eye', 'Lihat & salin', () => openView(it)),
+      act('copy', 'Salin ke vault saya', () => duplicateItem(it, null)));
+    else itemMenu.replaceChildren(
       act('star', it.fav ? 'Hapus dari favorit' : 'Favorit', () => { it.fav = !it.fav; save(it.fav ? 'Ditambahkan ke favorit' : 'Dihapus dari favorit'); }),
       act('edit', 'Edit', () => editItem(it)),
       act('folder', 'Pindah ke folder', () => moveToFolder([it])),
       act('clip', 'Lampiran', () => { openView(it); viewDlg.querySelector('.vd-att')?.scrollIntoView({ block: 'center' }); }),
-      act('copy', 'Duplikat', async () => {
-        const t = Date.now();
-        const c = { ...structuredClone(it), id: uid(), name: (it.name || '') + ' (salinan)', fav: false, archived: false, created: t, updated: t };
-        if (c.attachments?.length) {
-          try { for (const a of c.attachments) a.id = (await api('POST', `/api/attachments/${a.id}/copy`, {})).id; }
-          catch (e) { c.attachments = []; toast('Lampiran tidak ikut disalin: ' + e.message); }
-        }
-        data.items.push(c);
-        save('Item diduplikat');
-      }),
+      act('copy', 'Duplikat', () => duplicateItem(it, it.folder)),
       act('archive', it.archived ? 'Pulihkan dari arsip' : 'Arsipkan', () => {
         it.archived = !it.archived; it.updated = Date.now();
         save(it.archived ? 'Item diarsipkan' : 'Item dipulihkan');
@@ -670,6 +819,17 @@
     const left = Math.max(8, Math.min(r.right - m.width, innerWidth - m.width - 8));
     itemMenu.style.top = top + 'px'; itemMenu.style.left = left + 'px';
     itemMenu.querySelector('.menu-item').focus();
+  }
+  async function duplicateItem(it, folder) {
+    const t = Date.now();
+    const c = { ...structuredClone(it), id: uid(), name: (it.name || '') + ' (salinan)', fav: false, archived: false, created: t, updated: t, folder: folder || null };
+    if (c.attachments?.length) {
+      try { for (const a of c.attachments) a.id = (await api('POST', `/api/attachments/${a.id}/copy`, {})).id; }
+      catch (e) { c.attachments = []; toast('Lampiran tidak ikut disalin: ' + e.message); }
+    }
+    data.items.push(c);
+    render();
+    try { await persist(); toast(!folder && it.folder ? 'Disalin ke vault pribadimu' : 'Item diduplikat'); } catch {}
   }
   function closeItemMenu(focusBack) {
     if (itemMenu.hidden) return;
@@ -780,7 +940,7 @@
             h('button', { type: 'button', class: 'name-link', 'aria-haspopup': 'dialog', onclick: () => openView(i) }, i.name || '(tanpa nama)'),
             i.fav ? h('span', { class: 'ic-fav', title: 'Favorit' }, icon('star', true), h('span', { class: 'sr' }, 'Favorit')) : null,
             i.attachments?.length ? h('span', { class: 'ic-att', title: i.attachments.length + ' lampiran' }, icon('clip'), i.attachments.length) : null),
-          h('span', { class: 'c-owner', role: 'cell' }, h('span', { class: 'owner-badge' }, 'Saya')),
+          h('span', { class: 'c-owner', role: 'cell' }, h('span', { class: 'owner-badge' }, shared.get(i.folder) && !shared.get(i.folder).isOwner ? shared.get(i.folder).ownerName : 'Saya')),
           h('span', { class: 'c-opt', role: 'cell' }, h('button', { type: 'button', class: 'ic-more', 'aria-label': 'Opsi untuk ' + (i.name || 'item'), title: 'Opsi',
             'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (e) => openItemMenu(i, e.currentTarget) }, icon('more'))));
       }) : h('p', { class: 'empty' }, 'Tidak ada item yang cocok dengan pencarian.'));
@@ -790,9 +950,12 @@
 
   // ---------- pindah item ke folder (satu / banyak) ----------
   function moveToFolder(its) {
+    const ro = its.filter((i) => !canEdit(i));
+    its = its.filter(canEdit);
+    if (ro.length) toast(`${ro.length} item dilewati (akses hanya lihat)`);
     if (!its.length) return;
     const cur = its.length === 1 ? (its[0].folder || '') : (its.every((i) => i.folder === its[0].folder) ? (its[0].folder || '') : '');
-    const folders = [...data.folders].sort((a, b) => a.name.localeCompare(b.name));
+    const folders = [...writableFolders()].sort((a, b) => a.name.localeCompare(b.name));
     openModal({
       title: its.length === 1 ? `Pindahkan “${its[0].name || 'item'}”` : `Pindahkan ${its.length} item`,
       okLabel: 'Pindahkan',
@@ -805,7 +968,7 @@
         const nm = (v.newname || '').trim();
         if (nm) {
           if (nm.length > 60) throw new Error('Nama folder maksimal 60 karakter.');
-          let f = data.folders.find((x) => x.name.toLowerCase() === nm.toLowerCase());
+          let f = writableFolders().find((x) => x.name.toLowerCase() === nm.toLowerCase());
           if (!f) { f = { id: uid(), name: nm }; data.folders.push(f); }
           target = f.id;
         }
@@ -820,13 +983,15 @@
   }
 
   async function bulkAct(kind) {
-    const its = data.items.filter((i) => selected.has(i.id));
+    const picked = data.items.filter((i) => selected.has(i.id));
+    const its = picked.filter(canEdit);
+    if (picked.length > its.length) toast(`${picked.length - its.length} item dilewati (akses hanya lihat)`);
     if (!its.length) return;
     if (kind === 'delete' && !confirm(`Hapus ${its.length} item terpilih? Tidak bisa dibatalkan.`)) return;
     const t = Date.now();
     if (kind === 'fav') { const allFav = its.every((i) => i.fav); its.forEach((i) => { i.fav = !allFav; }); }
     if (kind === 'archive') its.forEach((i) => { i.archived = true; i.updated = t; });
-    if (kind === 'delete') data.items = data.items.filter((i) => !selected.has(i.id));
+    if (kind === 'delete') { const kill = new Set(its.map((i) => i.id)); data.items = data.items.filter((i) => !kill.has(i.id)); }
     selected.clear();
     render();
     try {
@@ -901,6 +1066,7 @@
             it.fav ? h('span', { class: 'ic-fav', title: 'Favorit' }, icon('star', true), h('span', { class: 'sr' }, 'Favorit')) : null),
           h('div', { class: 'vd-meta' },
             h('span', {}, icon('folder'), folderName(it.folder) || 'Tanpa folder'),
+            shared.get(it.folder) ? h('span', {}, icon('users'), shared.get(it.folder).isOwner ? 'Dibagikan' : 'Dibagikan oleh ' + shared.get(it.folder).ownerName) : null,
             it.archived ? h('span', {}, icon('archive'), 'Diarsipkan') : null)),
         h('h4', { class: 'vd-sec' }, 'Detail'),
         h('section', { class: 'vd-card vd-fields' }, rows.length ? rows : h('p', { class: 'muted small' }, 'Belum ada isi.')),
@@ -910,6 +1076,10 @@
         h('section', { class: 'vd-card vd-hist' },
           h('p', {}, 'Terakhir diubah: ', when(it.updated)),
           h('p', {}, 'Dibuat: ', when(it.created || it.updated)))),
+      !canEdit(it) ? h('footer', { class: 'vd-foot' },
+        h('span', { class: 'badge ro-badge' }, icon('eye'), 'Hanya lihat'),
+        h('span', { class: 'grow' }),
+        h('button', { type: 'button', class: 'btn', onclick: () => { closeView(); duplicateItem(it, null); } }, icon('copy'), 'Salin ke vault saya')) :
       h('footer', { class: 'vd-foot' },
         h('button', { type: 'button', class: 'btn primary', onclick: () => { closeView(); editItem(it, null, true); } }, 'Edit'),
         h('span', { class: 'grow' }),
@@ -986,16 +1156,16 @@
     const list = it.attachments || [];
     const input = h('input', { type: 'file', multiple: true, hidden: true });
     input.addEventListener('change', () => { const files = [...input.files]; input.value = ''; if (files.length) uploadAttachments(it, files); });
-    const busy = uploading === it.id;
+    const busy = uploading === it.id, ro = !canEdit(it);
     return h('section', { class: 'vd-card vd-att' },
       list.length
         ? list.map((a) => h('div', { class: 'att-row' },
             h('span', { class: 'att-ico' }, icon('clip')),
             h('div', { class: 'att-txt' }, h('span', { class: 'att-name' }, a.name), h('span', { class: 'small muted' }, fmtSize(a.size))),
             iconBtn('download', 'Unduh ' + a.name, () => downloadAttachment(a).catch((e) => toast(e.message))),
-            iconBtn('trash', 'Hapus lampiran ' + a.name, () => removeAttachment(it, a).catch((e) => toast(e.message)), { class: 'icon-btn vd-del' })))
+            ro ? null : iconBtn('trash', 'Hapus lampiran ' + a.name, () => removeAttachment(it, a).catch((e) => toast(e.message)), { class: 'icon-btn vd-del' })))
         : h('p', { class: 'muted small att-empty' }, 'Belum ada lampiran.'),
-      h('div', { class: 'att-foot' },
+      ro ? null : h('div', { class: 'att-foot' },
         h('button', { type: 'button', class: 'btn', disabled: busy, onclick: () => input.click() }, icon('clip'), busy ? 'Mengunggah…' : 'Tambah lampiran'),
         h('span', { class: 'small muted' }, `Maks. ${fmtSize(attachMax)} per file · terenkripsi`),
         input));
@@ -1067,14 +1237,16 @@
   // ---------- form item ----------
   function editItem(it, type, reopen) {
     type = it?.type || type;
+    if (it && !canEdit(it)) { toast('Kamu hanya punya akses lihat untuk item ini.'); return; }
     const T = TYPES[type];
-    const defFolder = it ? it.folder : currentFolder()?.id;
+    const cf = currentFolder();
+    const defFolder = it ? it.folder : (cf && canEditFolder(cf.id) ? cf.id : '');
     openModal({
       title: (it ? 'Edit ' : 'Tambah ') + T.label,
       fields: [
         { k: 'name', label: 'Nama', value: it?.name, required: true, placeholder: type === 'login' ? 'mis. Email kantor' : '' },
         ...T.fields.map((f) => ({ ...f, value: it ? it[f.k] : f.def })),
-        { k: 'folder', label: 'Folder', type: 'select', options: [['', 'Tanpa folder'], ...data.folders.map((f) => [f.id, f.name])], value: defFolder || '' },
+        { k: 'folder', label: 'Folder', type: 'select', options: [['', 'Tanpa folder'], ...writableFolders().map((f) => [f.id, f.name])], value: defFolder || '' },
       ],
       async onSave(v) {
         v.folder = v.folder || null;
@@ -1110,10 +1282,105 @@
   $('#folder-del').addEventListener('click', async () => {
     const f = currentFolder(); if (!f) return;
     const n = data.items.filter((i) => i.folder === f.id).length;
-    if (!confirm(`Hapus folder “${f.name}”?${n ? ` ${n} item di dalamnya tetap ada (tanpa folder).` : ''}`)) return;
+    const sf = shared.get(f.id);
+    if (sf && !sf.isOwner) return;
+    if (!confirm(sf ? `Hapus folder bersama “${f.name}”? Semua anggota kehilangan akses.${n ? ` ${n} item di dalamnya tetap ada di vault-mu (tanpa folder).` : ''}`
+      : `Hapus folder “${f.name}”?${n ? ` ${n} item di dalamnya tetap ada (tanpa folder).` : ''}`)) return;
+    if (sf) { try { await unshareFolder(f); } catch (e) { toast(e.message); return; } }
     data.items.forEach((i) => { if (i.folder === f.id) i.folder = null; });
     data.folders = data.folders.filter((x) => x !== f);
     await persist(); go('items', 'all'); toast('Folder dihapus');
+  });
+
+  // ---------- dialog berbagi folder ----------
+  shareDlg = h('dialog', { class: 'view-dlg share-dlg', 'aria-labelledby': 'share-title' });
+  document.body.append(shareDlg);
+  shareDlg.addEventListener('click', (e) => { if (e.target === shareDlg) shareDlg.close(); });
+  $('#folder-share').addEventListener('click', () => { const f = currentFolder(); if (f) openShare(f); });
+
+  function openShare(f) {
+    if (!myPriv) { toast('Fitur berbagi belum aktif. Kunci vault lalu masuk lagi.'); return; }
+    const sf = shared.get(f.id);
+    const owner = !sf || sf.isOwner;
+    const st = { draft: sf ? sf.members.filter((m) => m.role !== 'owner').map((m) => ({ ...m })) : [], err: '', busy: false };
+    const roleSel = (val, onchange, label) => h('select', { class: 'input role-sel', 'aria-label': label, onchange: (e) => onchange(e.target.value) },
+      h('option', { value: 'view', selected: val === 'view' }, 'Bisa lihat'),
+      h('option', { value: 'edit', selected: val === 'edit' }, 'Bisa edit'));
+    const person = (name, sub, ...tail) => h('div', { class: 'user-row' },
+      h('span', { class: 'user-av' }, (name[0] || '?').toUpperCase()),
+      h('div', { class: 'user-txt' }, h('span', { class: 'user-name' }, name, name === username ? h('span', { class: 'badge' }, 'Kamu') : null), sub ? h('span', { class: 'small muted' }, sub) : null),
+      ...tail);
+    const save = async () => {
+      st.busy = true; st.err = ''; draw();
+      try {
+        if (!sf) {
+          if (!st.draft.length) throw new Error('Tambahkan minimal satu anggota.');
+          await createShare(f, st.draft);
+          toast(`Folder “${f.name}” dibagikan ke ${st.draft.length} anggota`);
+        } else { await updateMembers(f, st.draft); toast('Anggota folder diperbarui'); }
+        shareDlg.close(); render();
+      } catch (e) { st.busy = false; st.err = e.message; draw(); }
+    };
+    const draw = () => {
+      const uIn = h('input', { class: 'input', placeholder: 'username anggota', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'aria-label': 'Username anggota' });
+      let newRole = 'view';
+      const add = async () => {
+        const u = uIn.value.trim().toLowerCase().replace(/\s+/g, '.');
+        if (!u) return;
+        if (st.draft.some((m) => m.username === u)) { st.err = 'User itu sudah jadi anggota.'; draw(); return; }
+        try {
+          const r = await api('GET', '/api/users/lookup?u=' + encodeURIComponent(u));
+          st.draft.push({ userId: r.userId, username: r.username, role: newRole, pub: r.pub, isNew: true }); st.err = '';
+        } catch (e) { st.err = e.message; }
+        draw(); shareDlg.querySelector('.share-add .input')?.focus();
+      };
+      uIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } });
+      shareDlg.replaceChildren(h('div', { class: 'share-wrap' },
+        h('header', { class: 'vd-head' },
+          h('h2', { id: 'share-title' }, (sf ? 'Folder bersama: ' : 'Bagikan folder: ') + f.name),
+          iconBtn('x', 'Tutup', () => shareDlg.close(), { class: 'icon-btn vd-close' })),
+        h('div', { class: 'vd-body' },
+          h('p', { class: 'share-note' }, icon('lock'), h('span', {}, 'Semua item di folder ini ikut dibagikan, termasuk item yang ditambahkan nanti. Isinya tetap terenkripsi end-to-end — server tidak bisa membacanya.')),
+          h('h4', { class: 'vd-sec' }, 'Anggota'),
+          h('section', { class: 'vd-card share-members' },
+            person(sf ? sf.ownerName : username, 'Pemilik'),
+            st.draft.map((m) => owner
+              ? person(m.username, m.isNew ? 'Baru — tersimpan setelah klik Simpan' : null,
+                  roleSel(m.role, (v) => { m.role = v; }, 'Hak akses ' + m.username),
+                  iconBtn('x', 'Keluarkan ' + m.username, () => { st.draft = st.draft.filter((x) => x !== m); draw(); }))
+              : person(m.username, ROLE_LABEL[m.role])),
+            st.draft.length ? null : h('p', { class: 'muted small share-empty' }, 'Belum ada anggota.')),
+          owner ? h('h4', { class: 'vd-sec' }, 'Tambah anggota') : null,
+          owner ? h('div', { class: 'share-add' }, uIn, roleSel('view', (v) => { newRole = v; }, 'Hak akses anggota baru'),
+            h('button', { type: 'button', class: 'btn', onclick: add }, icon('userPlus'), 'Tambah')) : null,
+          owner ? h('p', { class: 'small muted' }, '“Bisa lihat”: melihat & menyalin isi. “Bisa edit”: juga menambah, mengubah, dan menghapus item. Anggota yang dikeluarkan langsung kehilangan akses.') : null,
+          st.err ? h('p', { class: 'err', role: 'alert' }, st.err) : null),
+        h('footer', { class: 'vd-foot' },
+          sf && owner ? h('button', { type: 'button', class: 'btn danger', disabled: st.busy, onclick: async () => {
+            if (!confirm(`Berhenti membagikan “${f.name}”? Semua anggota kehilangan akses; isinya tetap ada di vault-mu.`)) return;
+            try { st.busy = true; draw(); await unshareFolder(f); shareDlg.close(); toast('Folder tidak lagi dibagikan'); }
+            catch (e) { st.busy = false; st.err = e.message; draw(); }
+          } }, 'Berhenti berbagi') : null,
+          sf && !owner ? h('button', { type: 'button', class: 'btn danger', onclick: async () => {
+            if (!confirm(`Keluar dari folder “${f.name}”? Kamu tidak bisa melihat isinya lagi kecuali diundang ulang.`)) return;
+            try { await leaveFolder(f); shareDlg.close(); toast('Kamu keluar dari folder'); } catch (e) { st.err = e.message; draw(); }
+          } }, 'Keluar dari folder') : null,
+          h('span', { class: 'grow' }),
+          h('button', { type: 'button', class: 'btn', onclick: () => shareDlg.close() }, owner ? 'Batal' : 'Tutup'),
+          owner ? h('button', { type: 'button', class: 'btn primary', disabled: st.busy, onclick: save }, st.busy ? 'Menyimpan…' : (sf ? 'Simpan' : 'Bagikan')) : null)));
+    };
+    draw();
+    shareDlg.showModal();
+    shareDlg.querySelector('.share-add .input')?.focus();
+  }
+
+  // perubahan anggota lain dimuat ulang saat jendela kembali aktif (bila tak ada perubahan lokal tertunda)
+  let lastSharedSync = 0;
+  window.addEventListener('focus', async () => {
+    if (!cryptoKey || !myPriv || !shared.size || Date.now() - lastSharedSync < 15000 || $('#modal').open || shareDlg.open) return;
+    for (const [id, sh] of shared) if (sharedJson(id) !== sh.snap) return;
+    lastSharedSync = Date.now();
+    try { await saving; await loadShared(); render(); } catch {}
   });
 
   // ---------- modal ----------
@@ -1212,7 +1479,7 @@
 
   // ---------- ekspor ----------
   $('#exp-enc').addEventListener('click', async () => {
-    const box = await seal(cryptoKey, data);
+    const box = await seal(cryptoKey, personalData());
     const blob = { app: 'brankas', v: 2, kdf: 'PBKDF2-SHA256+HKDF', iter: kdfIter, salt: b64(salt), iv: box.iv, ct: box.ct };
     download(`brankas-backup-${today()}.json`, JSON.stringify(blob), 'application/json');
     toast('Backup terenkripsi diunduh');
@@ -1375,8 +1642,9 @@
       const oldK = await deriveKeys(oldPw, salt, kdfIter);
       const s2 = crypto.getRandomValues(new Uint8Array(16));
       const k = await deriveKeys(newPw, s2, ITER);
-      const vault = await seal(k.encKey, data);
-      const r = await api('POST', '/api/account/password', { authKey: oldK.authKey, newKdfSalt: b64(s2), newKdfIter: ITER, newAuthKey: k.authKey, vault, rev });
+      const vault = await seal(k.encKey, personalData());
+      const newPrivEnc = myPrivPk8 ? await seal(k.encKey, { k: myPrivPk8 }) : undefined;
+      const r = await api('POST', '/api/account/password', { authKey: oldK.authKey, newKdfSalt: b64(s2), newKdfIter: ITER, newAuthKey: k.authKey, vault, rev, newPrivEnc });
       cryptoKey = k.encKey; salt = s2; kdfIter = ITER; rev = r.rev;
       await saveSession();
       e.target.reset();

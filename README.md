@@ -3,7 +3,7 @@
 Password manager untuk **login, kartu, identitas, catatan aman, SSH key, dan API key** yang berjalan di
 server kamu sendiri. Semua isi vault dienkripsi di browser sebelum dikirim ke server (*zero-knowledge*).
 
-**Fitur:** folder, favorit, arsip, lampiran terenkripsi, generator password 8–32 karakter,
+**Fitur:** folder, **folder bersama antar user (hak lihat/edit)**, favorit, arsip, lampiran terenkripsi, generator password 8–32 karakter,
 impor/ekspor (backup terenkripsi, JSON, CSV), multi-user dengan undangan admin, sesi tetap aktif saat
 refresh, verifikasi Cloudflare Turnstile, infografik ringkasan vault, dan tampilan responsif untuk HP.
 
@@ -37,6 +37,9 @@ master password ──PBKDF2-SHA256 (600.000x)──► masterKey ──HKDF─�
 - Server **tidak pernah** menerima master password atau isi vault. Database hanya berisi username, salt,
   hash scrypt dari `authKey`, dan vault yang sudah terenkripsi.
 - Lampiran dienkripsi per file di browser dengan kunci acak; server hanya tahu ukurannya.
+- **Folder bersama:** tiap user punya pasangan kunci ECDH P-256 (kunci privat dienkripsi kunci vault-nya). Isi folder
+  bersama dienkripsi kunci folder acak yang dibungkus per anggota dengan kunci publiknya. Saat anggota dikeluarkan,
+  kunci folder diganti. Server tetap tidak bisa membaca isi folder bersama.
 - Kalau database bocor, isinya tetap tidak bisa dibaca tanpa master password.
 - Konsekuensinya: **master password tidak bisa direset**. Kalau lupa, isi vault akun itu hilang.
 - Pengamanan lain: cookie sesi `HttpOnly` + `Secure` + `SameSite=Strict`, header anti-CSRF, CSP ketat,
@@ -325,6 +328,11 @@ Kalau `backup.sh`, service, atau timer berubah, salin ulang ke `/etc/systemd/sys
 
 Akun pertama otomatis menjadi **admin**. Admin melihat menu **Pengguna** dan pilihan **+ Tambah → Tambah user**.
 
+**Berbagi folder:** buka folder → **Bagikan** → tambah username anggota dengan hak **Bisa lihat** atau **Bisa edit**.
+Semua item di folder ikut terbagi (termasuk lampiran dan item baru). Anggota harus sudah pernah masuk sekali agar
+punya kunci berbagi. Pemilik bisa mengubah hak, mengeluarkan anggota, atau **Berhenti berbagi** (isi kembali ke vault
+pemilik); anggota bisa **Keluar dari folder**.
+
 - **Tambah user lewat undangan.** Admin membuat link undangan sekali pakai (berlaku 24 jam, 3 hari, atau 7 hari,
   bisa dikunci ke username tertentu). User baru membuka link itu dan membuat master password sendiri;
   admin tidak pernah tahu password-nya dan tidak bisa melihat isi vault-nya.
@@ -449,6 +457,13 @@ langkah pertamanya agar menjalankan `node` langsung di `/opt/brankas`.
 | POST | `/api/attachments/:id/copy` | Salin lampiran (untuk Duplikat item) |
 | GET | `/api/attachments/usage` | Pemakaian & kuota lampiran |
 | POST | `/api/invite/check` | Cek link undangan |
+| GET/POST | `/api/keys` | Kunci publik & kunci privat terenkripsi milik sendiri |
+| GET | `/api/users/lookup?u=` | Cari user & kunci publiknya (untuk menambah anggota) |
+| GET/POST | `/api/shared` | Daftar / buat folder bersama |
+| PUT/DELETE | `/api/shared/:id` | Simpan isi (pemilik & edit) / berhenti berbagi (pemilik) |
+| PUT | `/api/shared/:id/members` | Atur anggota & ganti kunci folder (pemilik) |
+| POST | `/api/shared/:id/leave` | Keluar dari folder (anggota) |
+| POST | `/api/shared/:id/attachments` | Tautkan lampiran ke folder bersama |
 | GET | `/api/admin/users` | Daftar user (admin) |
 | GET/POST | `/api/admin/invites` | Daftar / buat undangan (admin) |
 | DELETE | `/api/admin/invites/:id` | Batalkan undangan (admin) |
